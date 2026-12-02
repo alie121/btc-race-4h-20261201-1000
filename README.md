@@ -30,23 +30,27 @@ $100 round trip costs. The profit is the drift, so the bot:
 1. Buys a 98% core on the first bar and holds it to the flatten.
 2. Churns $100 slices to bank the guardrail cheaply: sells a slice after a
    +15 bps 5-bar rip, or at most 10 bars after the last buy; rebuys it after
-   a −5 bps 5-bar dip, or at most 5 bars after the sell. Stops after 22
-   filled orders (1 core + 11 sells + 10 rebuys; the last slice is closed by
-   the flatten), then holds to the flatten. A pace
-   check forces a trade whenever the filled count falls behind 22 orders by
-   bar 220, so the guardrail holds even if fills are rejected or the market
+   a −5 bps 5-bar dip, or at most 1 bar after the sell. Stops after 25
+   filled orders (1 core + 12 sells + 12 rebuys; the churn ends on a rebuy,
+   at full size into the flatten). A pace
+   check forces a trade whenever the filled count falls behind 25 orders by
+   bar 150, so the guardrail holds even if fills are rejected or the market
    goes flat. Entries use a tight 50 bps slippage cap, exits a wide 500 bps.
-3. Hard stop: if the position falls 5% under its cost, sell all and sit out.
-   It never fires on the dev window (max drawdown 3.1%).
+3. No stop-loss: a stop that fills strands the bot (the stage becomes
+   "stopped" and decide() returns [] forever) — on a −6% dip that recovers,
+   it banks 8 fills against the 20-trade gate. The 25% drawdown cap is the
+   only downside limit a 4-hour window needs. A pending-order timeout
+   (2 bars) drops a fill message that never arrives, so one lost message
+   cannot stall the bot for the rest of the window.
 
-Local dev grade (grade-local, process driver, commit 2dfc306): net PnL
-**+$20.632975**, 22 trades, max drawdown 2.9137%, exposure 0.8873, Sharpe
-0.02166, fees $1.592581, net PnL at 2x fees +$19.022536, 0 rejected,
+Local dev grade (grade-local, process driver, commit 9fc53e5): net PnL
+**+$22.825899**, 25 trades, max drawdown 3.2423%, exposure 0.9786, Sharpe
+0.02164, fees $1.753488, net PnL at 2x fees +$21.054536, 0 rejected,
 guardrails met, L1 regrade reproduced byte for byte. On every 240-bar slice
-of the dev window it banks exactly 22 trades, so the race guardrail (≥20
-trades) holds on any window with 2 spare orders; slice PnL runs −$6.75 to
-+$11.71 (mean +$0.06, sample std $7.15), tracking each window's drift like
-buy-and-hold minus ~$1.60 churn. A 100% core was tested and rejected: the buy
+of the dev window it banks exactly 25 trades, so the race guardrail (≥20
+trades) holds on any window with 5 spare orders; slice PnL runs −$8.16 to
++$11.04 (mean −$0.42, sample std $7.32), tracking each window's drift like
+buy-and-hold minus ~$1.75 churn. A 100% core was tested and rejected: the buy
 fills, but cash is then $0 and the first churn sell returns ~$99.9, under the
 $100 min notional, so the bot strands at 2 trades; the $20 buffer at 98%
 needs a −20% one-bar gap to break.

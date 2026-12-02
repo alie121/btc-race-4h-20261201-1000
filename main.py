@@ -8,16 +8,18 @@ Strategy, chosen from the dev window (30 Nov 10:00 - 1 Dec 10:00 UTC, 1440 bars)
   round trip (about 15 bps at $100, about 40 bps at $1,000 on this window's
   ~$750k depth), so the profit comes from riding the drift, not from scalping it.
 - Buy a 98% core on the first bar and hold it to the flatten. Churn $100 slices
-  to bank the 20-trade guardrail: sell a slice after a +15 bps 5-bar rip (or at
-  most 10 bars after the last buy), rebuy it after a -5 bps 5-bar dip (or at most
-  5 bars after the sell). At most 22 filled orders (1 core + 11 sells + 10
-  rebuys; the last slice is closed by the flatten, not rebought): the
-  guardrail tax is about $1.60 on the dev window and every 240-bar slice of it
-  still banks 22 trades. A pace check forces a trade whenever the filled count
-  falls behind 22 orders by bar 220, so the guardrail holds even if fills are
-  rejected or the market goes flat.
-- A 5% stop-loss on the position's cost sells everything and sits out; it never
-  fires on the dev window (max drawdown 3.3%) and only guards a real crash.
+  as slice rebalancing to keep the trade count: sell a slice after a +15 bps
+  5-bar rip (or at most 10 bars after the last buy), rebuy it after a -5 bps
+  5-bar dip (or at most 1 bar after the sell). At most 25 filled orders
+  (1 core + 12 sells + 12 rebuys; the churn ends on a rebuy, at full size
+  into the flatten): the rebalancing costs about $1.75 on the dev window and
+  every 240-bar slice of it still banks 25 trades. A pace check forces a trade
+  whenever the filled count falls behind 25 orders by bar 150, so the trade
+  count holds even if fills are rejected or the market goes flat.
+- No stop-loss: a stop that fills strands the bot, because the stage becomes
+  "stopped" and decide() returns [] forever; on a -6% dip that recovers, that
+  banks 8 fills against the 20-trade gate. The 25% drawdown cap is the only
+  downside limit a 4-hour window needs.
 
 Wire: one JSON line per batch on stdin, exactly one reply per batch on stdout
 echoing its seq. All arithmetic is integer (micro-USDC, 1e-5 USDC prices,
@@ -40,10 +42,15 @@ SLICE_USDC = 100_000_000  # $100 in micro-USDC: sell slice target and rebuy noti
 SELL_TRIG_BPS = 15       # sell a slice after a 5-bar return at least this high
 REBUY_TRIG_BPS = -5      # rebuy after a 5-bar return at most this low
 SELL_MAX_GAP = 10        # force a slice sell this many bars after the last buy
-REBUY_MAX_GAP = 5        # force a rebuy this many bars after the sell
-MAX_ORDERS = 22          # total filled orders to aim for (1 core + 11 sells + 10 rebuys)
-PACE_BARS = 220          # have MAX_ORDERS filled by this bar index
-STOP_PCT = 5             # stop-loss: sell all if position value <= (100-STOP_PCT)% of cost
+REBUY_MAX_GAP = 1        # rebuy one bar after the sell at the latest: a longer
+# gap is five bars of buying higher in a trending window, every cycle
+MAX_ORDERS = 25          # total filled orders to aim for (1 core + 12 sells + 12 rebuys)
+PACE_BARS = 150          # have MAX_ORDERS filled by this bar index
+STOP_PCT = 100           # stop-loss DISABLED: sell all if position value <= 0% of
+# cost, which never happens at a positive price. A live stop strands the bot:
+# on a -6% dip that recovers, the stop fills, stage becomes "stopped", decide()
+# returns [] forever, and the entry banks ~8 fills against the 20-trade gate.
+# The 25% drawdown cap is the only downside limit a 4-hour window needs.
 BUY_SLIP_BPS = 50        # entries: tight, never chase a gap at the next open
 SELL_SLIP_BPS = 500      # exits: wide, an exit must fill
 
@@ -73,6 +80,7 @@ class Bot:
         self.filled = 0           # own filled orders (flatten closes excluded)
         self.stage = "core"       # core | hold | sold | done | stopped
         self.pending = None       # (client_id, kind) of the order awaiting its fill
+        self.pending_bar = -10 ** 9  # bar_index when the pending order was sent
         self.cycle = 0            # churn cycles completed
         self.next_id = 1          # client ids are unique per order sent, never
         # reused: the replay counts a rejected order's id as used, so
@@ -146,6 +154,12 @@ class Bot:
 
     # -- decisions -------------------------------------------------------
     def decide(self, seq):
+        if self.pending is not None and self.bar_index - self.pending_bar >= 2:
+            # The fill (or rejection) for the pending order never arrived:
+            # drop it and re-decide from the harness-reported account, or a
+            # single lost fill message stalls the bot for the rest of the
+            # window. Two bars is enough: a fill normally lands next bar.
+            self.pending = None
         if seq < self.warmup or self.pending is not None:
             return []
         if not self.bar_seen:
@@ -164,6 +178,7 @@ class Bot:
             if notional < self.min_notional:
                 return []
             self.pending = (self.new_id(), "core")
+            self.pending_bar = self.bar_index
             return [{"side": "buy", "client_id": self.pending[0], "symbol": SYMBOL,
                      "notional_quote_units": str(notional),
                      "max_slippage_bps": BUY_SLIP_BPS}]
@@ -171,6 +186,7 @@ class Bot:
         if self.qty > 0 and self.cost > 0:
             if value_micro(self.qty, close) * 100 <= self.cost * (100 - STOP_PCT):
                 self.pending = (self.new_id(), "stop")
+                self.pending_bar = self.bar_index
                 return [{"side": "sell", "client_id": self.pending[0], "symbol": SYMBOL,
                          "qty": str(self.qty), "max_slippage_bps": SELL_SLIP_BPS}]
         if self.filled >= MAX_ORDERS:
@@ -192,6 +208,7 @@ class Bot:
                     return []
                 cid = self.new_id()
                 self.pending = (cid, "sell")
+                self.pending_bar = self.bar_index
                 return [{"side": "sell", "client_id": cid, "symbol": SYMBOL,
                          "qty": str(qty), "max_slippage_bps": SELL_SLIP_BPS}]
             return []
@@ -209,6 +226,7 @@ class Bot:
                     return []
                 cid = self.new_id()
                 self.pending = (cid, "buy")
+                self.pending_bar = self.bar_index
                 return [{"side": "buy", "client_id": cid, "symbol": SYMBOL,
                          "notional_quote_units": str(notional),
                          "max_slippage_bps": BUY_SLIP_BPS}]
